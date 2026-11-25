@@ -8,7 +8,9 @@ CREDENTIAL_FILE = CONFIG_DIR / "credential.json"
 
 # ── Base URL ────────────────────────────────────────────────────────
 BASE_URL = "https://www.reddit.com"
+API_BASE_URL = "https://api.reddit.com"
 OAUTH_URL = "https://oauth.reddit.com"
+ALLOWED_HOSTS = frozenset({"www.reddit.com", "api.reddit.com"})
 
 # ── Reddit JSON API ─────────────────────────────────────────────────
 # Reddit's public JSON API: append .json to any URL

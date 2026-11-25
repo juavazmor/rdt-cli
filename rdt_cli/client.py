@@ -8,6 +8,7 @@ from typing import Any
 from .config import DEFAULT_CONFIG, RuntimeConfig
 from .constants import (
     ALL_URL,
+    API_BASE_URL,
     COMMENT_URL,
     DEFAULT_LIMIT,
     HOME_URL,
@@ -30,6 +31,7 @@ from .constants import (
     VOTE_URL,
 )
 from .exceptions import (
+    ForbiddenError,
     RedditApiError,
 )
 from .fingerprint import BrowserFingerprint
@@ -37,6 +39,21 @@ from .session import SessionState
 from .transports import ReadTransport, WriteTransport
 
 logger = logging.getLogger(__name__)
+
+
+def _api_fallback_url(url: str) -> str | None:
+    """Map a relative www.reddit.com path to its api.reddit.com equivalent."""
+    if not url.startswith("/"):
+        return None
+    if url == MORECHILDREN_URL:
+        return None
+    if url in (ALL_URL, "/api/me.json"):
+        return f"{API_BASE_URL}{url}"
+    if url == HOME_URL:
+        return f"{API_BASE_URL}/"
+    if url.endswith(".json"):
+        return f"{API_BASE_URL}{url[:-5]}"
+    return f"{API_BASE_URL}{url}"
 
 
 class RedditClient:
@@ -126,8 +143,15 @@ class RedditClient:
         return self._write_transport.request(method, url, **kwargs)
 
     def _get(self, url: str, params: dict[str, Any] | None = None) -> Any:
-        """GET request."""
-        return self._request("GET", url, params=params)
+        """GET request with automatic fallback to api.reddit.com on HTTP 403."""
+        try:
+            return self._request("GET", url, params=params)
+        except ForbiddenError:
+            fallback = _api_fallback_url(url)
+            if not fallback:
+                raise
+            logger.info("%s blocked (403), retrying via %s", url, fallback)
+            return self._request("GET", fallback, params=params)
 
     def _post(self, url: str, data: dict[str, Any] | None = None) -> Any:
         """POST request."""
@@ -172,7 +196,7 @@ class RedditClient:
         params: dict[str, Any] = {"limit": limit, "raw_json": 1}
         if after:
             params["after"] = after
-        return self._get(ALL_URL, params=params)
+        return self._get(f"{API_BASE_URL}{ALL_URL}", params=params)
 
     def get_subreddit(
         self,
@@ -183,7 +207,7 @@ class RedditClient:
         time_filter: str | None = None,
     ) -> dict:
         """Get subreddit listing."""
-        url = f"/r/{subreddit}.json" if sort == "hot" else f"/r/{subreddit}/{sort}.json"
+        url = f"{API_BASE_URL}/r/{subreddit}" if sort == "hot" else f"{API_BASE_URL}/r/{subreddit}/{sort}"
         params: dict[str, Any] = {"limit": limit, "raw_json": 1}
         if after:
             params["after"] = after
@@ -249,9 +273,9 @@ class RedditClient:
     ) -> dict:
         """Search posts."""
         if subreddit:
-            url = SUBREDDIT_SEARCH_URL.format(subreddit=subreddit)
+            url = f"{API_BASE_URL}{SUBREDDIT_SEARCH_URL.format(subreddit=subreddit).removesuffix('.json')}"
         else:
-            url = SEARCH_URL
+            url = f"{API_BASE_URL}{SEARCH_URL.removesuffix('.json')}"
         params: dict[str, Any] = {
             "q": query,
             "sort": sort,

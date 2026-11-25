@@ -6,11 +6,12 @@ import logging
 import random
 import time
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
-import httpx
+from curl_cffi import requests as cffi_requests
 
 from .config import RuntimeConfig
-from .constants import BASE_URL
+from .constants import ALLOWED_HOSTS, BASE_URL
 from .exceptions import (
     ForbiddenError,
     NotFoundError,
@@ -42,19 +43,22 @@ class BaseTransport:
         self._max_retries = config.max_retries
         self._last_request_time = 0.0
         self._request_count = 0
-        self._http = httpx.Client(
+        self._http = cffi_requests.Session(
             base_url=BASE_URL,
             headers=self.default_headers(),
-            cookies=session.cookies,
-            follow_redirects=True,
-            timeout=httpx.Timeout(config.timeout),
+            allow_redirects=True,
+            timeout=config.timeout,
+            impersonate="chrome133a",
         )
+        for name, value in session.cookies.items():
+            if value:
+                self._http.cookies.set(name, value, domain=".reddit.com")
 
     def close(self) -> None:
         self._http.close()
 
     @property
-    def client(self) -> httpx.Client:
+    def client(self) -> cffi_requests.Session:
         return self._http
 
     @property
@@ -74,15 +78,22 @@ class BaseTransport:
                 jitter += random.uniform(2.0, 5.0)
             time.sleep(self._request_delay - elapsed + jitter)
 
-    def _merge_response_cookies(self, resp: httpx.Response) -> None:
+    def _validate_request_target(self, url: str) -> None:
+        target = urlparse(urljoin(f"{BASE_URL}/", url))
+        if target.scheme != "https" or target.hostname not in ALLOWED_HOSTS:
+            allowed = ", ".join(sorted(ALLOWED_HOSTS))
+            raise RedditApiError(f"Refusing request to {target.hostname}; allowed: {allowed}")
+
+    def _merge_response_cookies(self, resp: Any) -> None:
         for name, value in resp.cookies.items():
             if not value:
                 continue
-            self.client.cookies.set(name, value)
+            self.client.cookies.set(name, value, domain=".reddit.com")
             self.session.cookies[name] = value
         self.session.refresh_capabilities()
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        self._validate_request_target(url)
         self._rate_limit_delay()
         last_exc: Exception | None = None
 
@@ -131,7 +142,7 @@ class BaseTransport:
                 if not text.strip():
                     return {}
                 return resp.json()
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except cffi_requests.exceptions.RequestException as exc:
                 last_exc = exc
                 wait = (2**attempt) + random.uniform(0, 1)
                 logger.warning("Network error: %s, retrying in %.1fs", exc, wait)
