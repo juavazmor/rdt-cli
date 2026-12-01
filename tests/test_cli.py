@@ -972,3 +972,21 @@ class TestReadCompact:
         assert result.exit_code == 0
         assert "--compact" in result.output
 
+
+
+class TestExpiredSession:
+    def test_status_expired_session(self):
+        import base64
+        import time
+
+        from rdt_cli.auth import Credential
+
+        payload = base64.urlsafe_b64encode(json.dumps({"exp": time.time() - 86400}).encode()).decode().rstrip("=")
+        cred = Credential(cookies={"reddit_session": f"h.{payload}.s"}, source="browser:chrome")
+        with patch("rdt_cli.auth.get_credential", return_value=cred):
+            result = runner.invoke(cli, ["status", "--json"])
+        data = json.loads(result.output)["data"]
+        assert data["authenticated"] is False
+        assert data["expired"] is True
+        assert data["expires_at"]
+        assert "rdt login" in data["error"]

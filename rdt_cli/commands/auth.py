@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import click
 
 from ._common import (
@@ -16,16 +18,23 @@ from ._common import (
 @click.command()
 def login() -> None:
     """Extract browser cookies for Reddit authentication"""
-    from ..auth import extract_browser_credential, get_credential
+    from ..auth import expired_message, extract_browser_credential, format_expiry, get_credential
 
-    # Check if already logged in
+    # get_credential() already re-extracts from the browser when the saved session expired
     cred = get_credential()
+    if cred and cred.is_expired:
+        console.print(f"[red]❌ {expired_message(cred)}[/red]")
+        sys.exit(1)
     if cred:
-        console.print("[green]✅ Already authenticated[/green]")
+        until = f", valid until {format_expiry(cred.expires_at)}" if cred.expires_at else ""
+        console.print(f"[green]✅ Already authenticated[/green]{until}")
         return
 
     console.print("[dim]🔍 Searching for Reddit cookies in browsers...[/dim]")
     cred = extract_browser_credential()
+    if cred and cred.is_expired:
+        console.print(f"[red]❌ {expired_message(cred)}[/red]")
+        sys.exit(1)
     if cred:
         console.print(f"[green]✅ Login successful![/green] ({len(cred.cookies)} cookies extracted)")
     else:
@@ -46,7 +55,7 @@ def logout() -> None:
 @structured_output_options
 def status(as_json: bool, as_yaml: bool) -> None:
     """Check authentication status"""
-    from ..auth import CREDENTIAL_FILE, get_credential
+    from ..auth import CREDENTIAL_FILE, expired_message, format_expiry, get_credential
     from ..client import RedditClient
     from ..session import summarize_session
 
@@ -62,9 +71,19 @@ def status(as_json: bool, as_yaml: bool) -> None:
         "modhash_present": state.modhash_present,
         "last_verified_at": state.last_verified_at,
         "error": state.error,
+        "expires_at": None,
+        "expired": False,
     }
 
     if cred:
+        exp = cred.expires_at
+        info["expires_at"] = format_expiry(exp) if exp else None
+        info["expired"] = cred.is_expired
+
+    if cred and cred.is_expired:
+        info["authenticated"] = False
+        info["error"] = expired_message(cred)
+    elif cred:
         with RedditClient(cred) as client:
             result = client.validate_session()
         state = summarize_session(client.session)
@@ -88,6 +107,8 @@ def status(as_json: bool, as_yaml: bool) -> None:
             console.print(f"  [dim]user: {info['username']}[/dim]")
         console.print(f"  [dim]capabilities: {', '.join(info['capabilities']) or '-'}[/dim]")
         console.print(f"  [dim]source: {info['source']}[/dim]")
+        if info["expires_at"]:
+            console.print(f"  [dim]session expires: {info['expires_at']}[/dim]")
     else:
         console.print("[yellow]⚠️  Not authenticated[/yellow]")
         if info["error"]:

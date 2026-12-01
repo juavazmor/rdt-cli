@@ -8,11 +8,13 @@ Strategy:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from .constants import CONFIG_DIR, CREDENTIAL_FILE, REQUIRED_COOKIES
@@ -22,6 +24,40 @@ logger = logging.getLogger(__name__)
 # Credential TTL: attempt refresh after 7 days
 CREDENTIAL_TTL_DAYS = 7
 _CREDENTIAL_TTL_SECONDS = CREDENTIAL_TTL_DAYS * 86400
+
+# Warn (stderr) when the session expires within this many days
+EXPIRY_WARNING_DAYS = 14
+
+
+def session_expiry(cookies: dict[str, str]) -> float | None:
+    """Return the `exp` (Unix time) of the `reddit_session` JWT, or None if unknown.
+
+    The signature is not verified and the token is never logged or printed.
+    """
+    token = cookies.get("reddit_session")
+    if not token:
+        return None
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+        return float(exp) if exp is not None else None
+    except (IndexError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def format_expiry(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def expired_message(cred: Credential) -> str:
+    """Actionable message for a credential whose session already expired."""
+    where = "in the browser" if cred.source.startswith("browser") else "saved by rdt"
+    when = f" on {format_expiry(cred.expires_at)}" if cred.expires_at else ""
+    return (
+        f"Reddit session {where} expired{when}: open reddit.com in Chrome, log in, "
+        "wait a few seconds, then run `rdt login`"
+    )
 
 
 # ── Credential data class ───────────────────────────────────────────
@@ -50,6 +86,20 @@ class Credential:
     @property
     def is_valid(self) -> bool:
         return bool(self.cookies)
+
+    @property
+    def expires_at(self) -> float | None:
+        return session_expiry(self.cookies)
+
+    @property
+    def is_expired(self) -> bool:
+        exp = self.expires_at
+        return exp is not None and exp <= time.time()
+
+    @property
+    def days_left(self) -> float | None:
+        exp = self.expires_at
+        return None if exp is None else (exp - time.time()) / 86400
 
     def to_dict(self) -> dict[str, Any]:
         saved_at = self.saved_at or time.time()
@@ -99,15 +149,16 @@ def load_credential() -> Credential | None:
         if not cred.is_valid:
             return None
 
-        # TTL check — auto-refresh if stale
+        # Auto-refresh from the browser if the session expired or the copy is stale
         saved_at = data.get("saved_at", 0)
-        if saved_at and (time.time() - saved_at) > _CREDENTIAL_TTL_SECONDS:
-            logger.info("Credential older than %d days, attempting browser refresh", CREDENTIAL_TTL_DAYS)
+        stale = bool(saved_at) and (time.time() - saved_at) > _CREDENTIAL_TTL_SECONDS
+        if cred.is_expired or stale:
+            logger.info("Credential expired or older than %d days, attempting browser refresh", CREDENTIAL_TTL_DAYS)
             fresh = extract_browser_credential()
-            if fresh:
+            if fresh and not fresh.is_expired:
                 logger.info("Auto-refreshed credential from browser")
                 return fresh
-            logger.warning("Cookie refresh failed; using existing cookies")
+            logger.warning("Cookie refresh failed or browser session expired; using existing cookies")
 
         return cred
     except (json.JSONDecodeError, KeyError):
@@ -163,7 +214,8 @@ if cookies:
             cookies = json.loads(result.stdout.strip())
             if any(k in cookies for k in REQUIRED_COOKIES):
                 cred = Credential(cookies=cookies, source="browser:subprocess")
-                save_credential(cred)
+                if not cred.is_expired:
+                    save_credential(cred)
                 return cred
     except Exception as e:
         logger.debug("Subprocess extraction failed: %s", e)
@@ -184,7 +236,8 @@ def _extract_direct() -> Credential | None:
             cookies = {c.name: c.value for c in jar}
             if any(k in cookies for k in REQUIRED_COOKIES):
                 cred = Credential(cookies=cookies, source=f"browser:{fn.__name__}")
-                save_credential(cred)
+                if not cred.is_expired:
+                    save_credential(cred)
                 return cred
         except Exception:
             continue
@@ -195,7 +248,10 @@ def _extract_direct() -> Credential | None:
 
 
 def get_credential() -> Credential | None:
-    """Try saved → browser → return None."""
+    """Try saved → browser → return None.
+
+    The returned credential may be expired (check `is_expired`) when no fresher one exists.
+    """
     cred = load_credential()
     if cred:
         return cred

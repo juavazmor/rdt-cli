@@ -14,9 +14,9 @@ from typing import Any, TypeVar
 import click
 from rich.console import Console
 
-from ..auth import Credential, get_credential
+from ..auth import EXPIRY_WARNING_DAYS, Credential, expired_message, format_expiry, get_credential
 from ..client import RedditClient
-from ..exceptions import RedditApiError, SessionExpiredError, error_code_for_exception
+from ..exceptions import ForbiddenError, RedditApiError, SessionExpiredError, error_code_for_exception
 
 T = TypeVar("T")
 
@@ -179,18 +179,42 @@ def emit_error(
 # ── Auth / Client helpers ───────────────────────────────────────────
 
 
+def _warn_if_expiring(cred: Credential) -> None:
+    """Warn on stderr (never stdout) when the session is about to expire."""
+    days = cred.days_left
+    if days is not None and 0 < days <= EXPIRY_WARNING_DAYS:
+        console.print(
+            f"[yellow]⚠️  Reddit session expires in {int(days) + 1}d ({format_expiry(cred.expires_at)}): "
+            "open reddit.com in Chrome while logged in to renew it[/yellow]"
+        )
+
+
 def require_auth() -> Credential:
-    """Get credential or exit with error."""
+    """Get a valid credential or exit with error."""
     cred = get_credential()
     if not cred:
         console.print("[yellow]⚠️  Not logged in[/yellow]. Use [bold]rdt login[/bold] to authenticate")
         sys.exit(1)
+    if cred.is_expired:
+        console.print(f"[red]❌ {expired_message(cred)}[/red]")
+        sys.exit(1)
+    _warn_if_expiring(cred)
     return cred
 
 
 def optional_auth() -> Credential | None:
-    """Get credential if available, or None (for public endpoints)."""
-    return get_credential()
+    """Get a valid credential if available, or None (for public endpoints).
+
+    An expired session exits with an actionable error: Reddit answers 403 to it, and
+    anonymous requests are blocked too.
+    """
+    cred = get_credential()
+    if cred and cred.is_expired:
+        console.print(f"[red]❌ {expired_message(cred)}[/red]")
+        sys.exit(1)
+    if cred:
+        _warn_if_expiring(cred)
+    return cred
 
 
 def get_client(credential: Credential | None = None) -> RedditClient:
@@ -207,9 +231,17 @@ def run_client_action(credential: Credential | None, action: Callable[[RedditCli
         from ..auth import extract_browser_credential
 
         fresh = extract_browser_credential()
-        if fresh:
+        if fresh and not fresh.is_expired:
             with get_client(fresh) as client:
                 return action(client)
+        if fresh:
+            raise SessionExpiredError(expired_message(fresh)) from None
+        raise
+    except ForbiddenError as exc:
+        if credential and credential.is_expired:
+            raise SessionExpiredError(expired_message(credential)) from None
+        if credential:
+            exc.args = (f"{exc} (if the resource is not private, the Reddit session may be invalid: run `rdt status`)",)
         raise
 
 

@@ -15,9 +15,11 @@ class RedditApiError(Exception):
 class SessionExpiredError(RedditApiError):
     """Raised when session cookies have expired."""
 
-    def __init__(self):
+    def __init__(self, message: str | None = None):
         super().__init__(
-            "Session expired. Please re-login: rdt logout && rdt login",
+            message
+            or "Reddit session expired or rejected: open reddit.com in Chrome, log in, "
+            "wait a few seconds, then run `rdt login`",
             code=401,
         )
 
